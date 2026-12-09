@@ -28,6 +28,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -62,7 +63,7 @@ class CreateOrderDto {
   @IsEnum(PickupType) pickupType: PickupType;
   @IsOptional() @IsString() pickupDate?: string;
   @IsOptional() @IsString() pickupTime?: string;
-  @IsOptional() @IsString() notes?: string;
+  @IsOptional() @IsString() @MaxLength(500) notes?: string;
   /** Redeem stamp-card free drink (9th drink free). */
   @IsOptional() @IsBoolean() redeemFreeDrink?: boolean;
   @IsArray() @ArrayMinSize(1) @ValidateNested({ each: true }) @Type(() => OrderItemDto)
@@ -254,7 +255,8 @@ class OrdersService {
               ? new Date(`${dto.pickupDate}T00:00:00.000Z`)
               : undefined,
             pickupTime: dto.pickupTime,
-            notes: dto.notes,
+            notes: dto.notes?.trim() || null,
+            customerNotes: dto.notes?.trim() || null,
             subtotal,
             tax,
             total,
@@ -296,7 +298,9 @@ class OrdersService {
     void this.notifications.notifyStaff(
       'ORDER_NEW',
       'New order',
-      `Order ${order.orderNumber} — ${order.total} EUR`,
+      order.customerNotes
+        ? `Order ${order.orderNumber} — ${order.total} EUR · Note: ${order.customerNotes}`
+        : `Order ${order.orderNumber} — ${order.total} EUR`,
       { orderId: order.id, status: OrderStatus.RECEIVED },
     );
     return serialize(order);
@@ -357,7 +361,12 @@ class OrdersService {
           paymentStatus: PaymentStatus.PAID,
         }),
         ...(status === OrderStatus.DECLINED && notes
-          ? { notes: notes.trim().slice(0, 500) }
+          ? {
+              declineReason: notes.trim().slice(0, 500),
+              // Keep legacy `notes` as decline reason for older admin builds,
+              // without clearing customerNotes.
+              notes: notes.trim().slice(0, 500),
+            }
           : {}),
       },
       include: orderInclude,

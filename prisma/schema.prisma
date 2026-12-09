@@ -271,7 +271,12 @@ model Order {
   subtotal      Decimal       @db.Decimal(10, 2)
   tax           Decimal       @db.Decimal(10, 2)
   total         Decimal       @db.Decimal(10, 2)
+  /** Legacy notes field (kept in sync with customerNotes on create). */
   notes         String?
+  /** Customer note from the app — never overwritten by decline. */
+  customerNotes String?
+  /** Staff reason when an order is declined. */
+  declineReason String?
   /** True when checkout redeemed a free stamp-card drink. */
   redeemedStampReward Boolean @default(false)
   freeDrinkDiscount   Decimal @default(0) @db.Decimal(10, 2)
