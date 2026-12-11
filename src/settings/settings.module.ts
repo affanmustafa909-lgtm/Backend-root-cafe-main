@@ -6,6 +6,7 @@ import {
   Header,
   Module,
   Patch,
+  Query,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -244,6 +245,14 @@ class SettingsController {
       where: { id: BANNER_ID },
     });
     return { ...cfg, updatedAt: row?.updatedAt ?? null };
+  }
+
+  @Get('stamp-card/redemptions')
+  async stampCardRedemptions(@Query('limit') rawLimit?: string) {
+    const limit = rawLimit ? Number(rawLimit) : 50;
+    return this.stampCards.listRedemptions(
+      Number.isFinite(limit) ? limit : 50,
+    );
   }
 
   @Roles(...ManagerRoles)

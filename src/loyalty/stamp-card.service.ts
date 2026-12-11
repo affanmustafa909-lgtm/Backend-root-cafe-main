@@ -16,8 +16,16 @@ export type StampCardPublic = {
   stamps: number;
   stampsTowardReward: number;
   freeDrinkAvailable: boolean;
+  /** True when a free drink is already attached to an open (not completed) order. */
+  freeDrinkPending: boolean;
   freeDrinksEarned: number;
 };
+
+const ACTIVE_ORDER_STATUSES = [
+  'RECEIVED',
+  'PREPARING',
+  'READY_FOR_PICKUP',
+] as const;
 
 @Injectable()
 export class StampCardService {
@@ -91,20 +99,23 @@ export class StampCardService {
     const [config, card, pendingRedeem] = await Promise.all([
       this.getConfig(),
       this.getOrCreateCard(customerId),
+      // Only kitchen-active orders hold a redeem. Declined/cancelled must not
+      // permanently block the free drink or leave the card stuck at N/N.
       this.prisma.order.count({
         where: {
           customerId,
           redeemedStampReward: true,
           stampApplied: false,
-          status: { not: 'COMPLETED' },
+          status: { in: [...ACTIVE_ORDER_STATUSES] },
         },
       }),
     ]);
     const stampsTowardReward = Math.min(card.stamps, config.stampsRequired);
+    const freeDrinkPending = pendingRedeem > 0;
     const freeDrinkAvailable =
       config.enabled &&
       card.stamps >= config.stampsRequired &&
-      pendingRedeem === 0;
+      !freeDrinkPending;
 
     return {
       enabled: config.enabled,
@@ -114,6 +125,7 @@ export class StampCardService {
       stamps: card.stamps,
       stampsTowardReward,
       freeDrinkAvailable,
+      freeDrinkPending,
       freeDrinksEarned: card.freeDrinksEarned,
     };
   }
@@ -214,10 +226,13 @@ export class StampCardService {
         const card = await this.prisma.customerStampCard.findUniqueOrThrow({
           where: { customerId: order.customerId },
         });
+        // Spend one full reward cycle, then add any other stamps from this order.
+        // Example: 8/8 + free redeem → 0, then +earned from extra paid items.
+        const afterRedeem = Math.max(0, card.stamps - config.stampsRequired);
         await this.prisma.customerStampCard.update({
           where: { customerId: order.customerId },
           data: {
-            stamps: Math.max(0, card.stamps - config.stampsRequired) + earned,
+            stamps: afterRedeem + earned,
             lifetimeStamps: { increment: earned },
             freeDrinksEarned: { increment: 1 },
           },
@@ -239,6 +254,80 @@ export class StampCardService {
       });
       throw err;
     }
+  }
+
+  /**
+   * Admin: customers who earned free drinks + recent free-drink orders.
+   */
+  async listRedemptions(limit = 50) {
+    const take = Math.min(100, Math.max(1, Math.trunc(limit) || 50));
+    const [orders, leaders] = await Promise.all([
+      this.prisma.order.findMany({
+        where: { redeemedStampReward: true },
+        orderBy: { createdAt: 'desc' },
+        take,
+        select: {
+          id: true,
+          orderNumber: true,
+          status: true,
+          freeDrinkDiscount: true,
+          stampApplied: true,
+          createdAt: true,
+          statusChangedAt: true,
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phone: true,
+            },
+          },
+        },
+      }),
+      this.prisma.customerStampCard.findMany({
+        where: { freeDrinksEarned: { gt: 0 } },
+        orderBy: { freeDrinksEarned: 'desc' },
+        take,
+        select: {
+          freeDrinksEarned: true,
+          stamps: true,
+          lifetimeStamps: true,
+          updatedAt: true,
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phone: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    return {
+      redemptions: orders.map((o) => ({
+        orderId: o.id,
+        orderNumber: o.orderNumber,
+        status: o.status,
+        freeDrinkDiscount: Number(o.freeDrinkDiscount),
+        stampApplied: o.stampApplied,
+        createdAt: o.createdAt,
+        completedAt:
+          o.status === 'COMPLETED' ? o.statusChangedAt : null,
+        customer: o.customer,
+      })),
+      customers: leaders.map((row) => ({
+        customerId: row.customer.id,
+        name: row.customer.name,
+        email: row.customer.email,
+        phone: row.customer.phone,
+        freeDrinksEarned: row.freeDrinksEarned,
+        stamps: row.stamps,
+        lifetimeStamps: row.lifetimeStamps,
+        updatedAt: row.updatedAt,
+      })),
+    };
   }
 }
 
