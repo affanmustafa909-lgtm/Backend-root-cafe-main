@@ -2,8 +2,9 @@ import {
   BadRequestException,
   Injectable,
   Module,
+  NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 const APP_ID = 'default';
@@ -206,14 +207,9 @@ export class StampCardService {
     if (!config.enabled) return;
 
     try {
-      const items = await this.prisma.orderItem.findMany({
-        where: { orderId: order.id },
-        select: {
-          quantity: true,
-          unitPriceSnapshot: true,
-          product: { select: { stampsAwarded: true } },
-        },
-      });
+      // Prefer per-product stampsAwarded; fall back to 1-per-unit so older
+      // published APKs / DBs without that column still reset correctly.
+      const items = await this.loadOrderStampItems(order.id);
       const { total, freeUnitStamps } = this.stampsFromItems(items);
       // A redeemed free drink does not earn its product stamps; other lines still do.
       const earned = order.redeemedStampReward
@@ -254,6 +250,99 @@ export class StampCardService {
       });
       throw err;
     }
+  }
+
+  /** Load line stamps with safe fallback for older schemas / published apps. */
+  private async loadOrderStampItems(orderId: string): Promise<
+    {
+      quantity: number;
+      unitPriceSnapshot: Prisma.Decimal;
+      product: { stampsAwarded: number } | null;
+    }[]
+  > {
+    try {
+      return await this.prisma.orderItem.findMany({
+        where: { orderId },
+        select: {
+          quantity: true,
+          unitPriceSnapshot: true,
+          product: { select: { stampsAwarded: true } },
+        },
+      });
+    } catch {
+      const legacy = await this.prisma.orderItem.findMany({
+        where: { orderId },
+        select: { quantity: true, unitPriceSnapshot: true },
+      });
+      return legacy.map((row) => ({
+        quantity: row.quantity,
+        unitPriceSnapshot: row.unitPriceSnapshot,
+        product: { stampsAwarded: 1 },
+      }));
+    }
+  }
+
+  /**
+   * Admin repair for stuck cards on already-published APKs.
+   * Uses the same loyalty fields old clients already poll.
+   */
+  async adminResetCard(
+    customerId: string,
+    opts?: { stamps?: number; applyStuckCompleted?: boolean },
+  ) {
+    const customer = await this.prisma.user.findFirst({
+      where: { id: customerId, role: Role.CUSTOMER },
+      select: { id: true },
+    });
+    if (!customer) {
+      throw new NotFoundException('Customer not found');
+    }
+
+    // 1) Finish completed free-drink orders that never applied (real reset).
+    if (opts?.applyStuckCompleted !== false) {
+      const stuck = await this.prisma.order.findMany({
+        where: {
+          customerId,
+          redeemedStampReward: true,
+          stampApplied: false,
+          status: 'COMPLETED',
+        },
+        select: {
+          id: true,
+          customerId: true,
+          redeemedStampReward: true,
+          stampApplied: true,
+        },
+      });
+      for (const order of stuck) {
+        await this.applyOnOrderCompleted(order);
+      }
+    }
+
+    // 2) Release redeem holds on declined/other terminal orders so
+    // GET /loyalty/stamp-card (used by published APKs) unblocks again.
+    await this.prisma.order.updateMany({
+      where: {
+        customerId,
+        redeemedStampReward: true,
+        stampApplied: false,
+        status: { notIn: [...ACTIVE_ORDER_STATUSES, 'COMPLETED'] },
+      },
+      data: { stampApplied: true },
+    });
+
+    const nextStamps =
+      typeof opts?.stamps === 'number' && Number.isFinite(opts.stamps)
+        ? Math.max(0, Math.trunc(opts.stamps))
+        : 0;
+
+    await this.getOrCreateCard(customerId);
+    await this.prisma.customerStampCard.update({
+      where: { customerId },
+      data: { stamps: nextStamps },
+    });
+
+    return this.getCustomerView(customerId);
   }
 
   /**
